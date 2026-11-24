@@ -4485,6 +4485,22 @@ async function renderToStream(
         metadata.statusCode = res.statusCode
       }
 
+      if (
+        err != null &&
+        !allCapturedErrors.some(
+          (e) =>
+            e === err ||
+            (typeof e === 'object' &&
+              e !== null &&
+              typeof err === 'object' &&
+              'digest' in e &&
+              'digest' in err &&
+              e.digest === err.digest)
+        )
+      ) {
+        allCapturedErrors.unshift(err)
+      }
+
       const [errorPreinitScripts, errorBootstrapScript] = getRequiredScripts(
         buildManifest,
         assetPrefix,
@@ -4587,7 +4603,7 @@ async function renderToStream(
             getServerInsertedHTML: makeGetServerInsertedHTML({
               polyfills,
               renderServerInsertedHTML,
-              serverCapturedErrors: [],
+              serverCapturedErrors: allCapturedErrors,
               basePath,
               tracingMetadata: tracingMetadata,
             }),
@@ -4689,7 +4705,7 @@ async function renderToStream(
             getServerInsertedHTML: makeGetServerInsertedHTML({
               polyfills,
               renderServerInsertedHTML,
-              serverCapturedErrors: [],
+              serverCapturedErrors: allCapturedErrors,
               basePath,
               tracingMetadata: tracingMetadata,
             }),
@@ -10556,6 +10572,22 @@ async function prerenderToStream(
       }
     }
 
+    if (
+      err != null &&
+      !allCapturedErrors.some(
+        (e) =>
+          e === err ||
+          (typeof e === 'object' &&
+            e !== null &&
+            typeof err === 'object' &&
+            'digest' in e &&
+            'digest' in err &&
+            e.digest === err.digest)
+      )
+    ) {
+      allCapturedErrors.unshift(err)
+    }
+
     const [errorPreinitScripts, errorBootstrapScript] = getRequiredScripts(
       buildManifest,
       assetPrefix,
@@ -10828,7 +10860,7 @@ async function prerenderToStream(
         const getServerInsertedHTML = makeGetServerInsertedHTML({
           polyfills,
           renderServerInsertedHTML,
-          serverCapturedErrors: [],
+          serverCapturedErrors: allCapturedErrors,
           basePath,
           tracingMetadata: tracingMetadata,
         })
@@ -11048,7 +11080,7 @@ async function prerenderToStream(
           getServerInsertedHTML: makeGetServerInsertedHTML({
             polyfills,
             renderServerInsertedHTML,
-            serverCapturedErrors: [],
+            serverCapturedErrors: allCapturedErrors,
             basePath,
             tracingMetadata: tracingMetadata,
           }),

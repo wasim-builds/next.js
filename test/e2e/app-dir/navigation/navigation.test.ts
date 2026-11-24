@@ -801,6 +801,13 @@ describe('app dir - navigation', () => {
       )
     })
 
+    it('should emit refresh meta tag for redirect page when streaming without Suspense', async () => {
+      const html = await next.render('/redirect/streaming-no-suspense')
+      expect(html).toContain(
+        '<meta id="__next-page-redirect" http-equiv="refresh" content="1;url=/redirect/result"/>'
+      )
+    })
+
     it('should contain default meta tags in error page', async () => {
       const html = await next.render('/not-found/servercomponent')
       expect(html).toContain('<meta name="robots" content="noindex"/>')
