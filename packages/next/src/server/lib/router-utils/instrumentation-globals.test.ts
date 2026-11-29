@@ -198,4 +198,62 @@ describe('instrumentation lifecycle spans', () => {
       },
     ])
   })
+
+  it('retries registration on subsequent calls after register() rejects', async () => {
+    writeInstrumentation(`
+      let calls = 0
+      exports.register = async () => {
+        calls++
+        if (calls === 1) {
+          throw new Error('database not ready')
+        }
+      }
+    `)
+    const globals = loadGlobals()
+
+    await expect(
+      globals.ensureInstrumentationRegistered(projectDir, '.next')
+    ).rejects.toThrow(
+      'An error occurred while loading instrumentation hook: database not ready'
+    )
+
+    // Subsequent call should retry register() and succeed instead of returning the cached rejection.
+    await expect(
+      globals.ensureInstrumentationRegistered(projectDir, '.next')
+    ).resolves.toBeUndefined()
+
+    // Once succeeded, later calls do not re-run register().
+    await expect(
+      globals.ensureInstrumentationRegistered(projectDir, '.next')
+    ).resolves.toBeUndefined()
+  })
+
+  it('retries deferred-span registration on subsequent calls after register() rejects', async () => {
+    writeInstrumentation(`
+      let calls = 0
+      exports.register = async () => {
+        calls++
+        if (calls === 1) {
+          throw new Error('temporary failure')
+        }
+      }
+    `)
+    const globals = loadGlobals()
+
+    await expect(
+      globals.ensureInstrumentationRegisteredWithDeferredSpans(
+        projectDir,
+        '.next'
+      )
+    ).rejects.toThrow(
+      'An error occurred while loading instrumentation hook: temporary failure'
+    )
+
+    const emit = await globals.ensureInstrumentationRegisteredWithDeferredSpans(
+      projectDir,
+      '.next'
+    )
+    expect(emit).toBeDefined()
+    emit!()
+  })
 })

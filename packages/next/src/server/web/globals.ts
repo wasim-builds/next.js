@@ -49,7 +49,13 @@ export async function edgeInstrumentationOnRequestError(
 let registerInstrumentationPromise: Promise<void> | null = null
 export function ensureInstrumentationRegistered() {
   if (!registerInstrumentationPromise) {
-    registerInstrumentationPromise = registerInstrumentation()
+    const promise = registerInstrumentation().catch((err) => {
+      if (registerInstrumentationPromise === promise) {
+        registerInstrumentationPromise = null
+      }
+      throw err
+    })
+    registerInstrumentationPromise = promise
   }
   return registerInstrumentationPromise
 }
