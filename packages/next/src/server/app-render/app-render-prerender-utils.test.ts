@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { PassThrough } from 'node:stream'
 import { ReplayableNodeStream } from './app-render-prerender-utils'
 
@@ -163,6 +164,46 @@ describe('ReplayableNodeStream', () => {
 
       const received = await errorPromise
       expect(received).toBe(testError)
+    })
+
+    it('preserves consumer AsyncLocalStorage context for live chunks and end', async () => {
+      const als = new AsyncLocalStorage<string>()
+      const source = new PassThrough()
+      const replayable = als.run('producer-ctx', () => {
+        const r = new ReplayableNodeStream(source)
+        source.write(new Uint8Array([1]))
+        return r
+      })
+
+      // createReplayStream() is called outside the consumer's ALS scope
+      const replay = replayable.createReplayStream()
+
+      const observedDataContexts: Array<string | undefined> = []
+      let observedEndContext: string | undefined
+
+      const done = new Promise<void>((resolve) => {
+        als.run('consumer-ctx', () => {
+          replay.on('data', () => {
+            observedDataContexts.push(als.getStore())
+          })
+          replay.on('end', () => {
+            observedEndContext = als.getStore()
+            resolve()
+          })
+        })
+      })
+
+      // Wait for a macrotask gap before emitting live chunks from producer context
+      await tick()
+
+      als.run('producer-ctx', () => {
+        source.write(new Uint8Array([2]))
+        source.end()
+      })
+
+      await done
+      expect(observedDataContexts).toEqual(['consumer-ctx', 'consumer-ctx'])
+      expect(observedEndContext).toBe('consumer-ctx')
     })
   })
 

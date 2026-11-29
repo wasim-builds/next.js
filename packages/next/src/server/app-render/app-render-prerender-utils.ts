@@ -158,6 +158,7 @@ export class ReplayableNodeStream {
     }
 
     let ReadableCtor: typeof import('node:stream').Readable
+    let AsyncResourceCtor: typeof import('node:async_hooks').AsyncResource
     if (process.env.NEXT_RUNTIME === 'edge') {
       throw new InvariantError(
         'Node.js Readable cannot be teed in the edge runtime'
@@ -170,9 +171,17 @@ export class ReplayableNodeStream {
         ReadableCtor = (
           __non_webpack_require__('node:stream') as typeof import('node:stream')
         ).Readable
+        AsyncResourceCtor = (
+          __non_webpack_require__(
+            'node:async_hooks'
+          ) as typeof import('node:async_hooks')
+        ).AsyncResource
       } else {
         ReadableCtor = (require('node:stream') as typeof import('node:stream'))
           .Readable
+        AsyncResourceCtor = (
+          require('node:async_hooks') as typeof import('node:async_hooks')
+        ).AsyncResource
       }
     }
 
@@ -181,12 +190,21 @@ export class ReplayableNodeStream {
     let bufferDrained = false
     const isDone = this._done
     const sourceError = this._error
+    let consumerAsyncResource:
+      | InstanceType<typeof import('node:async_hooks').AsyncResource>
+      | undefined
+    const captureConsumerAsyncResource = () => {
+      if (consumerAsyncResource === undefined) {
+        consumerAsyncResource = new AsyncResourceCtor('ReplayableNodeStream')
+      }
+    }
 
     const stream = new ReadableCtor({
       // Replay the source representation, including the original boundaries
       // that the Node Flight reader uses to frame text rows.
       objectMode: this._objectMode,
       read() {
+        captureConsumerAsyncResource()
         if (!bufferDrained) {
           bufferDrained = true
           for (let i = bufferIndex; i < bufferedChunks.length; i++) {
@@ -200,6 +218,12 @@ export class ReplayableNodeStream {
       },
     })
 
+    stream.on('newListener', (event) => {
+      if (event === 'data' || event === 'readable') {
+        captureConsumerAsyncResource()
+      }
+    })
+
     if (sourceError) {
       stream.destroy(sourceError)
       return stream
@@ -209,15 +233,29 @@ export class ReplayableNodeStream {
       return stream
     }
 
+    const runInConsumerScope = (fn: () => void) => {
+      if (consumerAsyncResource !== undefined) {
+        consumerAsyncResource.runInAsyncScope(fn)
+      } else {
+        fn()
+      }
+    }
+
     const subscriber: ReplayableStreamSubscriber = {
       onChunk: (chunk) => {
-        stream.push(chunk)
+        runInConsumerScope(() => {
+          stream.push(chunk)
+        })
       },
       onEnd: () => {
-        stream.push(null)
+        runInConsumerScope(() => {
+          stream.push(null)
+        })
       },
       onError: (err) => {
-        stream.destroy(err)
+        runInConsumerScope(() => {
+          stream.destroy(err)
+        })
       },
     }
     this._subscribers.add(subscriber)
