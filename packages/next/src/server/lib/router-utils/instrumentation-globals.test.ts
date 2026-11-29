@@ -198,4 +198,67 @@ describe('instrumentation lifecycle spans', () => {
       },
     ])
   })
+
+  it('retries ensureInstrumentationRegistered after register() rejects and caches once it succeeds', async () => {
+    writeInstrumentation(`
+      let calls = 0
+      exports.register = async () => {
+        calls++
+        globalThis.__registerCalls = calls
+        if (calls === 1) throw new Error('database not ready')
+      }
+    `)
+    const globals = loadGlobals()
+
+    await expect(
+      globals.ensureInstrumentationRegistered(projectDir, '.next')
+    ).rejects.toThrow(
+      'An error occurred while loading instrumentation hook: database not ready'
+    )
+    expect((globalThis as any).__registerCalls).toBe(1)
+
+    await globals.ensureInstrumentationRegistered(projectDir, '.next')
+    expect((globalThis as any).__registerCalls).toBe(2)
+
+    await globals.ensureInstrumentationRegistered(projectDir, '.next')
+    expect((globalThis as any).__registerCalls).toBe(2)
+  })
+
+  it('retries ensureInstrumentationRegisteredWithDeferredSpans after register() rejects', async () => {
+    writeInstrumentation(`
+      let calls = 0
+      exports.register = async () => {
+        calls++
+        globalThis.__deferredRegisterCalls = calls
+        if (calls === 1) throw new Error('database not ready')
+      }
+    `)
+    const globals = loadGlobals()
+
+    await expect(
+      globals.ensureInstrumentationRegisteredWithDeferredSpans(
+        projectDir,
+        '.next'
+      )
+    ).rejects.toThrow(
+      'An error occurred while loading instrumentation hook: database not ready'
+    )
+    expect((globalThis as any).__deferredRegisterCalls).toBe(1)
+
+    const emit = await globals.ensureInstrumentationRegisteredWithDeferredSpans(
+      projectDir,
+      '.next'
+    )
+    expect((globalThis as any).__deferredRegisterCalls).toBe(2)
+    expect(emit).toBeDefined()
+    emit!()
+
+    const secondEmit =
+      await globals.ensureInstrumentationRegisteredWithDeferredSpans(
+        projectDir,
+        '.next'
+      )
+    expect((globalThis as any).__deferredRegisterCalls).toBe(2)
+    expect(secondEmit).toBeUndefined()
+  })
 })

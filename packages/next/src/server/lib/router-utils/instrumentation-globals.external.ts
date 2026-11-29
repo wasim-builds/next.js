@@ -213,15 +213,33 @@ export async function instrumentationOnRequestError(
 }
 
 let registerInstrumentationPromise: Promise<void> | null = null
+
+function startRegisterInstrumentation(
+  projectDir: string,
+  distDir: string,
+  deferredSpans?: InstrumentationLifecycleSpan[]
+): Promise<void> {
+  const promise = registerInstrumentation(
+    projectDir,
+    distDir,
+    deferredSpans
+  ).catch((err) => {
+    // Allow subsequent calls to retry registration if register() rejected.
+    if (registerInstrumentationPromise === promise) {
+      registerInstrumentationPromise = null
+    }
+    throw err
+  })
+  registerInstrumentationPromise = promise
+  return promise
+}
+
 export function ensureInstrumentationRegistered(
   projectDir: string,
   distDir: string
 ) {
   if (!registerInstrumentationPromise) {
-    registerInstrumentationPromise = registerInstrumentation(
-      projectDir,
-      distDir
-    )
+    return startRegisterInstrumentation(projectDir, distDir)
   }
   return registerInstrumentationPromise
 }
@@ -244,12 +262,7 @@ export async function ensureInstrumentationRegisteredWithDeferredSpans(
   }
 
   const deferredSpans: InstrumentationLifecycleSpan[] = []
-  registerInstrumentationPromise = registerInstrumentation(
-    projectDir,
-    distDir,
-    deferredSpans
-  )
-  await registerInstrumentationPromise
+  await startRegisterInstrumentation(projectDir, distDir, deferredSpans)
   if (deferredSpans.length === 0) {
     return undefined
   }
