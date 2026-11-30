@@ -1,10 +1,5 @@
 import type { RouteTree } from './segment-cache/cache'
-import React, {
-  useEffect,
-  useMemo,
-  useInsertionEffect,
-  useDeferredValue,
-} from 'react'
+import React, { Suspense, useEffect, useMemo, useInsertionEffect } from 'react'
 import {
   AppRouterContext,
   LayoutRouterContext,
@@ -196,10 +191,11 @@ function Head({
   // If no prefetch data is available, then we go straight to rendering `head`.
   const resolvedPrefetchRsc = prefetchHead !== null ? prefetchHead : head
 
-  // We use `useDeferredValue` to handle switching between the prefetched and
-  // final values. The second argument is returned on initial render, then it
-  // re-renders with the first argument.
-  return useDeferredValue(head, resolvedPrefetchRsc)
+  // Render the final head inside a Suspense boundary with the prefetched head
+  // as fallback, rather than `useDeferredValue`, so that already-resolved head
+  // data commits immediately without an intermediate empty head render that
+  // would transiently clear `document.title`.
+  return <Suspense fallback={resolvedPrefetchRsc}>{head}</Suspense>
 }
 
 /**

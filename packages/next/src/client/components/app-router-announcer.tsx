@@ -43,28 +43,69 @@ export function AppRouterAnnouncer({ tree }: { tree: FlightRouterState }) {
 
   const [routeAnnouncement, setRouteAnnouncement] = useState('')
   const previousTitle = useRef<string | undefined>(undefined)
+  const previousH1 = useRef<string | undefined>(undefined)
 
   useEffect(() => {
+    const getH1Text = () => {
+      const pageHeader = document.querySelector('h1')
+      return pageHeader
+        ? pageHeader.innerText || pageHeader.textContent || ''
+        : ''
+    }
+
+    const h1Text = getH1Text()
+
     let currentTitle = ''
     if (document.title) {
       currentTitle = document.title
-    } else {
-      const pageHeader = document.querySelector('h1')
-      if (pageHeader) {
-        currentTitle = pageHeader.innerText || pageHeader.textContent || ''
-      }
+    } else if (
+      previousH1.current === undefined ||
+      previousH1.current !== h1Text
+    ) {
+      // Only fall back to the first <h1> when it actually changed from the
+      // previous route, avoiding latching an unchanged layout header while
+      // <title> is still streaming (e.g. async generateMetadata).
+      currentTitle = h1Text
     }
 
     // Only announce the title change, but not for the first load because screen
     // readers do that automatically.
     if (
       previousTitle.current !== undefined &&
+      currentTitle &&
       previousTitle.current !== currentTitle
     ) {
       setRouteAnnouncement(currentTitle)
     }
-    previousTitle.current = currentTitle
+    if (currentTitle) {
+      previousTitle.current = currentTitle
+    } else if (previousTitle.current === undefined) {
+      previousTitle.current = ''
+    }
+    previousH1.current = h1Text
   }, [tree])
+
+  useEffect(() => {
+    if (typeof MutationObserver === 'undefined' || !document.head) {
+      return
+    }
+    const observer = new MutationObserver(() => {
+      if (
+        document.title &&
+        previousTitle.current !== undefined &&
+        previousTitle.current !== document.title
+      ) {
+        setRouteAnnouncement(document.title)
+        previousTitle.current = document.title
+      }
+    })
+    observer.observe(document.head, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+    })
+    return () => observer.disconnect()
+  }, [])
 
   return portalNode ? createPortal(routeAnnouncement, portalNode) : null
 }
