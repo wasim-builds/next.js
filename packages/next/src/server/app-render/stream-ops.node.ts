@@ -543,6 +543,142 @@ function createRootLayoutValidatorTransform(): Transform {
 
 export { renderToWebFlightStream } from './stream-ops.web'
 
+function isFlightLengthPrefixedTag(tag: number): boolean {
+  return (
+    tag === 84 /* T */ ||
+    tag === 65 /* A */ ||
+    tag === 79 /* O */ ||
+    tag === 111 /* o */ ||
+    tag === 98 /* b */ ||
+    tag === 85 /* U */ ||
+    tag === 83 /* S */ ||
+    tag === 115 /* s */ ||
+    tag === 76 /* L */ ||
+    tag === 108 /* l */ ||
+    tag === 71 /* G */ ||
+    tag === 103 /* g */ ||
+    tag === 77 /* M */ ||
+    tag === 109 /* m */ ||
+    tag === 86 /* V */
+  )
+}
+
+export function createFlightStreamNormalizationTransform(): Transform {
+  // Mirror React's Node Flight reader framing state across chunks so we detect
+  // when a binary (or 0-length) row header like `2:o0,` ends at the tail of a
+  // Uint8Array chunk right before React flushes a long string row. React's
+  // processBinaryChunk leaves _rowState = 4 on that chunk boundary, which causes
+  // processStringChunk to crash on the following string chunk.
+  let rowState = 0
+  let rowTag = 0
+  let rowLength = 0
+
+  function advanceBinaryFraming(chunk: Uint8Array): void {
+    let i = 0
+    while (i < chunk.length) {
+      switch (rowState) {
+        case 0: {
+          const colonIdx = chunk.indexOf(58 /* ':' */, i)
+          if (colonIdx === -1) {
+            i = chunk.length
+          } else {
+            i = colonIdx + 1
+            rowState = 1
+          }
+          break
+        }
+        case 1: {
+          const tag = chunk[i]
+          if (isFlightLengthPrefixedTag(tag)) {
+            rowTag = tag
+            rowState = 2
+            i++
+          } else if (
+            (tag > 64 && tag < 91) ||
+            tag === 35 /* '#' */ ||
+            tag === 114 /* 'r' */ ||
+            tag === 120 /* 'x' */
+          ) {
+            rowTag = tag
+            rowState = 3
+            i++
+          } else {
+            rowTag = 0
+            rowState = 3
+          }
+          break
+        }
+        case 2: {
+          const byte = chunk[i++]
+          if (byte === 44 /* ',' */) {
+            rowState = 4
+          } else {
+            rowLength = (rowLength << 4) | (byte > 96 ? byte - 87 : byte - 48)
+          }
+          break
+        }
+        case 3: {
+          const nlIdx = chunk.indexOf(10 /* '\n' */, i)
+          if (nlIdx === -1) {
+            i = chunk.length
+          } else {
+            i = nlIdx + 1
+            rowState = 0
+            rowTag = 0
+            rowLength = 0
+          }
+          break
+        }
+        case 4: {
+          const available = chunk.length - i
+          if (available >= rowLength) {
+            i += rowLength
+            rowState = 0
+            rowTag = 0
+            rowLength = 0
+          } else {
+            rowLength -= available
+            i = chunk.length
+          }
+          break
+        }
+        default: {
+          rowState = 0
+          i = chunk.length
+          break
+        }
+      }
+    }
+  }
+
+  return new Transform({
+    objectMode: true,
+    transform(chunk: string | Uint8Array, _encoding, callback) {
+      if (typeof chunk === 'string') {
+        // TODO: We can remove toWellFormed() if React starts escaping lone surrogates.
+        const wellFormed = chunk.toWellFormed()
+        if (rowState === 4 && (rowLength === 0 || rowTag !== 84) /* 'T' */) {
+          // A 0-length row header (e.g. `2:o0,`) ended at the boundary of the
+          // preceding Uint8Array chunk. Convert this string chunk to a Buffer
+          // so React's Node Flight reader stays in processBinaryChunk to flush
+          // the pending 0-byte row before parsing this row.
+          const buf = Buffer.from(wellFormed, 'utf8')
+          advanceBinaryFraming(buf)
+          callback(null, buf)
+          return
+        }
+        rowState = 0
+        rowTag = 0
+        rowLength = 0
+        callback(null, wellFormed)
+        return
+      }
+      advanceBinaryFraming(chunk)
+      callback(null, chunk)
+    },
+  })
+}
+
 export function renderToNodeFlightStream(
   ComponentMod: FlightComponentMod,
   payload: FlightPayload,
@@ -562,13 +698,7 @@ export function renderToNodeFlightStream(
 
   // React writes long rows as strings and its Node reader parses them as
   // written. A byte-mode stream would encode them, so this one is object mode.
-  const pt = new Transform({
-    objectMode: true,
-    transform(chunk: string | Uint8Array, _encoding, callback) {
-      // TODO: We can remove this if React starts escaping lone surrogates.
-      callback(null, typeof chunk === 'string' ? chunk.toWellFormed() : chunk)
-    },
-  })
+  const pt = createFlightStreamNormalizationTransform()
   const pipeable = ComponentMod.renderToPipeableStream!(
     payload,
     clientModules,

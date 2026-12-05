@@ -35,4 +35,16 @@ describe('Flight native chunks', () => {
     const logs = await browser.log()
     expect(logs.filter((log) => log.source === 'error')).toEqual([])
   })
+
+  it('renders an empty Uint8Array alongside a long RSC model row without crashing SSR', async () => {
+    const $ = await next.render$('/empty-typed-array')
+    expect($('#empty-typed-array-result').text()).toBe('0 bytes, 40 entries')
+
+    const browser = await next.browser('/empty-typed-array')
+    expect(await browser.elementByCss('#empty-typed-array-result').text()).toBe(
+      '0 bytes, 40 entries'
+    )
+    const logs = await browser.log()
+    expect(logs.filter((log) => log.source === 'error')).toEqual([])
+  })
 })
