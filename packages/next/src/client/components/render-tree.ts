@@ -24,6 +24,7 @@ import {
 import {
   segmentCacheMap,
   type SegmentCacheEntry,
+  type FulfilledSegmentCacheEntry,
   type RouteTree,
   type RootRouteTree,
   type RSCSegmentData,
@@ -152,6 +153,11 @@ const enum NavigationTaskExitStatus {
   RedirectRetry = 3,
 }
 
+type PendingPrefetchTask = {
+  task: NavigationTask
+  promise: Promise<boolean>
+}
+
 export type NavigationRequestAccumulation = {
   separateRefreshUrls: Set<string> | null
   /**
@@ -160,6 +166,12 @@ export type NavigationRequestAccumulation = {
    * during a refresh where the route structure didn't change).
    */
   scrollRef: ScrollRef | null
+  /**
+   * Tracks in-flight static prefetches that were assumed to be complete when
+   * building the navigation tree. If any fails to fulfill (resolves to null),
+   * a dynamic fallback request is spawned for the failed segments.
+   */
+  pendingPrefetches: Array<PendingPrefetchTask> | null
 }
 
 /**
@@ -187,6 +199,7 @@ export function createInitialRenderTreeForHydration(
   const accumulation: NavigationRequestAccumulation = {
     separateRefreshUrls: null,
     scrollRef: null,
+    pendingPrefetches: null,
   }
   const parentNeedsDynamicRequest = false
   const restrictToShell = false
@@ -439,6 +452,7 @@ function updateRenderTreeOnNavigation(
   // or response seed instead.
   let newRenderTree: RouteTree<CacheNode>
   let needsDynamicRequest: boolean
+  let pendingPrefetch: Promise<boolean> | null = null
   const paramsChange = compareParams(
     oldRenderTree.varyPath,
     newRouteTree.varyPath
@@ -506,6 +520,7 @@ function updateRenderTreeOnNavigation(
         )
         newRenderTree = result.node
         needsDynamicRequest = result.needsDynamicRequest
+        pendingPrefetch = result.pendingPrefetch
         break
       }
     }
@@ -535,6 +550,7 @@ function updateRenderTreeOnNavigation(
     )
     newRenderTree = result.node
     needsDynamicRequest = result.needsDynamicRequest
+    pendingPrefetch = result.pendingPrefetch
 
     // Carry forward the old node's scrollRef. This preserves scroll intent
     // when a prior navigation's render tree is replaced by a refresh before
@@ -691,7 +707,9 @@ function updateRenderTreeOnNavigation(
     refreshState
   )
 
-  return createNavigationTask(
+  // Pass the scroll ref through to the new task. Wait — `newFlightRouterState`
+  // above creates the route state matching this task.
+  const task = createNavigationTask(
     needsDynamicRequest
       ? NavigationTaskStatus.Pending
       : NavigationTaskStatus.Fulfilled,
@@ -706,6 +724,10 @@ function updateRenderTreeOnNavigation(
     ),
     taskChildren
   )
+  if (pendingPrefetch !== null) {
+    accumulatePendingPrefetch(accumulation, task, pendingPrefetch)
+  }
+  return task
 }
 
 /**
@@ -793,6 +815,7 @@ function createRenderTreeOnNavigation(
   )
   const newRenderTree = result.node
   const needsDynamicRequest = result.needsDynamicRequest
+  const pendingPrefetch = result.pendingPrefetch
 
   const isLeafSegment = newSlots === null
   if (isLeafSegment) {
@@ -851,7 +874,7 @@ function createRenderTreeOnNavigation(
     refreshState
   )
 
-  return createNavigationTask(
+  const task = createNavigationTask(
     needsDynamicRequest
       ? NavigationTaskStatus.Pending
       : NavigationTaskStatus.Fulfilled,
@@ -866,6 +889,10 @@ function createRenderTreeOnNavigation(
     ),
     taskChildren
   )
+  if (pendingPrefetch !== null) {
+    accumulatePendingPrefetch(accumulation, task, pendingPrefetch)
+  }
+  return task
 }
 
 // Converts a route tree node into the router state the client sends back to
@@ -950,6 +977,18 @@ function createDynamicRequestTree(
     dynamicRequestTree = null
   }
   return dynamicRequestTree
+}
+
+function accumulatePendingPrefetch(
+  accumulation: NavigationRequestAccumulation,
+  task: NavigationTask,
+  promise: Promise<boolean>
+) {
+  if (accumulation.pendingPrefetches === null) {
+    accumulation.pendingPrefetches = [{ task, promise }]
+  } else {
+    accumulation.pendingPrefetches.push({ task, promise })
+  }
 }
 
 function accumulateRefreshUrl(
@@ -1040,7 +1079,11 @@ function createRenderTreeForSegment(
   // When freshness is CommitPrepared, the time the prepare phase started.
   // Null for all other navigations.
   preparedAt: number | null
-): { node: RouteTree<CacheNode>; needsDynamicRequest: boolean } {
+): {
+  node: RouteTree<CacheNode>
+  needsDynamicRequest: boolean
+  pendingPrefetch: Promise<boolean> | null
+} {
   // Construct an owned render tree using data from the BFCache, the client's
   // Segment Cache, or seeded from a server response.
   //
@@ -1092,6 +1135,7 @@ function createRenderTreeForSegment(
               )
             ),
             needsDynamicRequest: false,
+            pendingPrefetch: null,
           }
         }
       }
@@ -1125,6 +1169,7 @@ function createRenderTreeForSegment(
             )
           ),
           needsDynamicRequest: false,
+          pendingPrefetch: null,
         }
       }
       break
@@ -1156,6 +1201,7 @@ function createRenderTreeForSegment(
       return {
         node: createRenderTree(tree, cacheNode),
         needsDynamicRequest: false,
+        pendingPrefetch: null,
       }
     }
     case FreshnessPolicy.HistoryTraversal:
@@ -1179,6 +1225,7 @@ function createRenderTreeForSegment(
             )
           ),
           needsDynamicRequest: false,
+          pendingPrefetch: null,
         }
       }
       break
@@ -1195,6 +1242,8 @@ function createRenderTreeForSegment(
   let cachedRsc: React.ReactNode | null = null
   let isCachedRscPartial: boolean = true
   let cachedVaryParams: VaryParams | null = null
+  let pendingPrefetchEntryPromise: Promise<FulfilledSegmentCacheEntry | null> | null =
+    null
 
   const segmentEntry = readSegmentCacheEntryForNavigation(
     now,
@@ -1217,22 +1266,20 @@ function createRenderTreeForSegment(
         // an in-progress request. Since it's extremely likely to arrive
         // before the dynamic data response, we might as well use it.
         const promiseForFulfilledEntry = waitForSegmentCacheEntry(segmentEntry)
-        cachedRsc = promiseForFulfilledEntry.then((entry) =>
-          entry !== null ? entry.rsc : null
-        )
-        // The entry's data hasn't arrived, and neither has the source of the
-        // params it depends on; `cachedVaryParams` stays null.
-        // Because the request is still pending, we typically don't know yet
-        // whether the response will be partial. We shouldn't skip this segment
-        // during the dynamic navigation request. Otherwise, we might need to
-        // do yet another request to fill in the remaining data, creating
-        // a waterfall.
-        //
-        // The exception is a request we expect to return the segment fully
-        // complete, like a legacy prefetch. If so, we can assume the response
-        // will have nothing left to request.
-        isCachedRscPartial =
-          segmentEntry.completeness !== Completeness.FullyComplete
+        if (segmentEntry.completeness === Completeness.FullyComplete) {
+          // Because this request is expected to return the segment fully
+          // complete, we omit it from the initial dynamic navigation request.
+          // However, if the prefetch fails to fulfill (resolves to `null`, e.g.
+          // because the response was non-PPR or errored), we keep the segment
+          // suspended via DeferredRsc and fall back to fetching it dynamically.
+          pendingPrefetchEntryPromise = promiseForFulfilledEntry
+          isCachedRscPartial = false
+        } else {
+          cachedRsc = promiseForFulfilledEntry.then((entry) =>
+            entry !== null ? entry.rsc : null
+          )
+          isCachedRscPartial = true
+        }
         break
       }
       case EntryStatus.Empty:
@@ -1286,6 +1333,8 @@ function createRenderTreeForSegment(
   // source when the response arrives (finishPendingCacheNode).
   let varyParams: VaryParams | null
   let doesSegmentNeedDynamicRequest: boolean
+  let pendingPrefetch: Promise<boolean> | null = null
+  let deferredPendingPrefetchRsc: PendingDeferredRsc<any> | null = null
 
   if (seedRsc !== null) {
     // We already have a dynamic server response for this segment.
@@ -1295,6 +1344,13 @@ function createRenderTreeForSegment(
       prefetchRsc = cachedRsc
       rsc = seedRsc
       varyParams = seedVaryParams
+    } else if (pendingPrefetchEntryPromise !== null) {
+      // A complete prefetch is still in flight, and we also have seed data as
+      // a fallback if it fails to fulfill.
+      prefetchRsc = null
+      deferredPendingPrefetchRsc = createDeferredRsc<any>()
+      rsc = deferredPendingPrefetchRsc
+      varyParams = null
     } else {
       // We already have a completely cached segment. Ignore the seed data,
       // which may still be streaming in. This shouldn't happen in the normal
@@ -1316,6 +1372,15 @@ function createRenderTreeForSegment(
       prefetchRsc = cachedRsc
       rsc = createDeferredRsc()
       varyParams = null
+    } else if (pendingPrefetchEntryPromise !== null) {
+      // An in-flight prefetch is expected to fulfill this segment completely.
+      // Use a DeferredRsc so LayoutRouter stays suspended (rather than
+      // committing `null` for a blank segment) if the prefetch fails and we
+      // fall back to a dynamic request.
+      prefetchRsc = null
+      deferredPendingPrefetchRsc = createDeferredRsc<any>()
+      rsc = deferredPendingPrefetchRsc
+      varyParams = null
     } else {
       // The data is fully cached.
       prefetchRsc = null
@@ -1336,12 +1401,65 @@ function createRenderTreeForSegment(
     writeToBFCache(now, tree.varyPath, cacheNode, dynamicStaleAt)
   }
 
+  if (
+    pendingPrefetchEntryPromise !== null &&
+    deferredPendingPrefetchRsc !== null
+  ) {
+    const deferredRsc = deferredPendingPrefetchRsc
+    if (seedRsc !== null) {
+      pendingPrefetchEntryPromise.then(
+        (entry) => {
+          if (entry !== null) {
+            cacheNode.varyParams = entry.varyParams
+            deferredRsc.resolve(entry.rsc, null)
+            if (freshness !== FreshnessPolicy.Gesture) {
+              updateBFCacheEntryFromDynamicResponse(
+                tree.varyPath,
+                cacheNode,
+                dynamicStaleAt
+              )
+            }
+          } else {
+            cacheNode.varyParams = seedVaryParams
+            deferredRsc.resolve(seedRsc, null)
+          }
+        },
+        () => {
+          cacheNode.varyParams = seedVaryParams
+          deferredRsc.resolve(seedRsc, null)
+        }
+      )
+    } else {
+      pendingPrefetch = pendingPrefetchEntryPromise.then(
+        (entry) => {
+          if (entry !== null) {
+            cacheNode.varyParams = entry.varyParams
+            deferredRsc.resolve(entry.rsc, null)
+            if (freshness !== FreshnessPolicy.Gesture) {
+              updateBFCacheEntryFromDynamicResponse(
+                tree.varyPath,
+                cacheNode,
+                dynamicStaleAt
+              )
+            }
+            return false
+          }
+          // Leave `deferredRsc` pending so LayoutRouter remains suspended
+          // while the fallback dynamic request loads this segment.
+          return true
+        },
+        () => true
+      )
+    }
+  }
+
   return {
     node: createRenderTree(tree, cacheNode),
     // TODO: We should store this field on the CacheNode itself. I think we can
     // probably unify NavigationTask, CacheNode, and DeferredRsc into a
     // single type. Or at least CacheNode and DeferredRsc.
     needsDynamicRequest: doesSegmentNeedDynamicRequest,
+    pendingPrefetch,
   }
 }
 
@@ -1426,12 +1544,41 @@ export function spawnDynamicRequests(
   map: CacheMap<SegmentCacheEntry>,
   signal: AbortSignal | undefined
 ): void {
+  const pendingPrefetches = accumulation.pendingPrefetches
   let dynamicRequestTree = navigation.tree.dynamicRequestTree
   if (dynamicRequestTree === null) {
     if (navigation.head.status === NavigationTaskStatus.Pending) {
       // Every segment is cached, but the head is not. Ask the server for the
       // head alone.
       dynamicRequestTree = MetadataOnlyRequestTree
+    } else if (pendingPrefetches !== null) {
+      // Every segment is either cached or has an in-flight static prefetch
+      // expected to be complete. Wait for those prefetches to settle; if any
+      // fails to fulfill, fall back to a dynamic request for those segments.
+      const fallbackPromise = waitForPendingPrefetchesAndFetchFallback(
+        navigation,
+        pendingPrefetches,
+        primaryUrl,
+        nextUrl,
+        freshnessPolicy,
+        routeCacheEntry,
+        navigationLock,
+        map,
+        signal,
+        null
+      )
+      const voidPromise = finishNavigationTask(
+        navigation,
+        nextUrl,
+        fallbackPromise,
+        null,
+        routeCacheEntry,
+        navigateType,
+        freshnessPolicy,
+        null
+      )
+      voidPromise.then(noop, noop)
+      return
     } else {
       // This navigation was fully cached. There are no dynamic requests to spawn.
       if (freshnessPolicy !== FreshnessPolicy.Prepare) {
@@ -1524,6 +1671,28 @@ export function spawnDynamicRequests(
     }
   }
 
+  let fallbackState: PendingPrefetchFallbackState | null = null
+  if (pendingPrefetches !== null) {
+    fallbackState = { canceled: false }
+    const fallbackPromise = waitForPendingPrefetchesAndFetchFallback(
+      navigation,
+      pendingPrefetches,
+      primaryUrl,
+      nextUrl,
+      freshnessPolicy,
+      routeCacheEntry,
+      navigationLock,
+      map,
+      signal,
+      fallbackState
+    )
+    if (refreshRequestPromises === null) {
+      refreshRequestPromises = [fallbackPromise]
+    } else {
+      refreshRequestPromises.push(fallbackPromise)
+    }
+  }
+
   // Further async operations are moved into this separate function to
   // discourage sequential network requests.
   const voidPromise = finishNavigationTask(
@@ -1533,11 +1702,122 @@ export function spawnDynamicRequests(
     refreshRequestPromises,
     routeCacheEntry,
     navigateType,
-    freshnessPolicy
+    freshnessPolicy,
+    fallbackState
   )
   // `finishNavigationTask` is responsible for error handling, so we can attach
   // noop callbacks to this promise.
   voidPromise.then(noop, noop)
+}
+
+type PendingPrefetchFallbackState = {
+  canceled: boolean
+}
+
+function buildDynamicRequestTreeForTasks(
+  task: NavigationTask,
+  targetTasks: Set<NavigationTask>,
+  parentNeedsDynamicRequest: boolean
+): FlightRouterState | null {
+  const needsDynamicRequest = targetTasks.has(task)
+  const taskChildren = task.children
+  let childNeedsDynamicRequest = false
+  const dynamicRequestTreeChildren: {
+    [parallelRouteKey: string]: FlightRouterState
+  } = {}
+
+  if (taskChildren !== null) {
+    for (const [parallelRouteKey, taskChild] of taskChildren) {
+      const childRequestTree = buildDynamicRequestTreeForTasks(
+        taskChild,
+        targetTasks,
+        parentNeedsDynamicRequest || needsDynamicRequest
+      )
+      if (childRequestTree !== null) {
+        childNeedsDynamicRequest = true
+        dynamicRequestTreeChildren[parallelRouteKey] = childRequestTree
+      } else {
+        dynamicRequestTreeChildren[parallelRouteKey] = taskChild.route
+      }
+    }
+  }
+
+  return createDynamicRequestTree(
+    task.route,
+    dynamicRequestTreeChildren,
+    needsDynamicRequest,
+    childNeedsDynamicRequest,
+    parentNeedsDynamicRequest
+  )
+}
+
+async function waitForPendingPrefetchesAndFetchFallback(
+  navigation: RootNavigationTask,
+  pendingPrefetches: Array<PendingPrefetchTask>,
+  primaryUrl: URL,
+  nextUrl: string | null,
+  freshnessPolicy: FreshnessPolicy,
+  routeCacheEntry: FulfilledRouteCacheEntry | null,
+  navigationLock: NavigationLock | null,
+  map: CacheMap<SegmentCacheEntry>,
+  signal: AbortSignal | undefined,
+  fallbackState: PendingPrefetchFallbackState | null
+): ReturnType<typeof fetchMissingDynamicData> {
+  const results = await Promise.all(pendingPrefetches.map((p) => p.promise))
+  if (signal?.aborted || fallbackState?.canceled) {
+    return {
+      exitStatus: NavigationTaskExitStatus.Done,
+      url: primaryUrl,
+      seed: null,
+    }
+  }
+
+  const failedTasks = new Set<NavigationTask>()
+  for (let i = 0; i < pendingPrefetches.length; i++) {
+    if (results[i]) {
+      const task = pendingPrefetches[i].task
+      task.status = NavigationTaskStatus.Pending
+      failedTasks.add(task)
+    }
+  }
+
+  if (failedTasks.size === 0) {
+    return {
+      exitStatus: NavigationTaskExitStatus.Done,
+      url: primaryUrl,
+      seed: null,
+    }
+  }
+
+  let fallbackDynamicRequestTree = buildDynamicRequestTreeForTasks(
+    navigation.tree,
+    failedTasks,
+    false
+  )
+  if (fallbackDynamicRequestTree === null) {
+    if (failedTasks.has(navigation.head)) {
+      fallbackDynamicRequestTree = MetadataOnlyRequestTree
+    } else {
+      return {
+        exitStatus: NavigationTaskExitStatus.Done,
+        url: primaryUrl,
+        seed: null,
+      }
+    }
+  }
+
+  return fetchMissingDynamicData(
+    navigation.tree,
+    navigation.head,
+    fallbackDynamicRequestTree,
+    primaryUrl,
+    nextUrl,
+    freshnessPolicy,
+    routeCacheEntry,
+    navigationLock,
+    map,
+    signal
+  )
 }
 
 async function finishNavigationTask(
@@ -1549,7 +1829,8 @@ async function finishNavigationTask(
   > | null,
   routeCacheEntry: FulfilledRouteCacheEntry | null,
   navigateType: 'push' | 'replace',
-  freshnessPolicy: FreshnessPolicy
+  freshnessPolicy: FreshnessPolicy,
+  fallbackState: PendingPrefetchFallbackState | null
 ): Promise<void> {
   // Wait for all the requests to finish, or for the first one to fail.
   let exitStatus = await waitForRequestsToFinish(
@@ -1600,6 +1881,9 @@ async function finishNavigationTask(
 
   switch (exitStatus) {
     case NavigationTaskExitStatus.Canceled: {
+      if (fallbackState !== null) {
+        fallbackState.canceled = true
+      }
       // This navigation was superseded and its request aborted. Its cache nodes
       // may already be reused by the newer navigation, so leave them untouched
       // for the newer request to fulfill. If the tree was abandoned entirely,
@@ -1613,6 +1897,9 @@ async function finishNavigationTask(
       return
     }
     case NavigationTaskExitStatus.SoftRetry: {
+      if (fallbackState !== null) {
+        fallbackState.canceled = true
+      }
       // Some data failed to finish loading. Trigger a soft retry that re-fetches
       // the tree's dynamic data.
       // TODO: As an extra precaution against soft retry loops, consider
@@ -1633,6 +1920,9 @@ async function finishNavigationTask(
       return
     }
     case NavigationTaskExitStatus.RedirectRetry: {
+      if (fallbackState !== null) {
+        fallbackState.canceled = true
+      }
       // The route matched, but the request was redirected, so we committed the
       // wrong canonical URL. Re-resolve the route to invalidate the now-stale
       // route cache and correct the URL — but reuse the data we already received
@@ -1652,6 +1942,9 @@ async function finishNavigationTask(
       return
     }
     case NavigationTaskExitStatus.HardRetry: {
+      if (fallbackState !== null) {
+        fallbackState.canceled = true
+      }
       // Some data failed to finish loading in a non-recoverable way, such as a
       // network error. Trigger an MPA navigation.
       //
