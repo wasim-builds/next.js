@@ -45,8 +45,14 @@ export function refreshDynamicData(
   freshnessPolicy: FreshnessPolicy.RefreshAll | FreshnessPolicy.HMRRefresh,
   signal: AbortSignal | undefined
 ): ReducerState {
-  // During a refresh, invalidate the BFCache, which may contain dynamic data.
-  invalidateBfCache()
+  if (freshnessPolicy === FreshnessPolicy.HMRRefresh) {
+    // An HMR refresh can reflect edits to any route, so invalidate the whole
+    // BFCache. By contrast, router.refresh() (FreshnessPolicy.RefreshAll) only
+    // refreshes the current route: createRenderTreeForSegment skips reading the
+    // BFCache and overwrites the current route's segments in place, leaving
+    // cached dynamic data for other routes intact.
+    invalidateBfCache()
+  }
 
   const currentNextUrl = state.nextUrl
 

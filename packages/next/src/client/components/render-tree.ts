@@ -33,6 +33,7 @@ import {
   doesRouteStructureMatch,
   readSegmentCacheEntryForNavigation,
   waitForSegmentCacheEntry,
+  getCurrentSegmentCacheVersion,
   invalidateRouteCacheEntries,
   bufferAndWriteNavigationResponse,
   EntryStatus,
@@ -481,7 +482,8 @@ function updateRenderTreeOnNavigation(
               navigatedAt,
               newRouteTree.varyPath,
               cacheNode,
-              seedDynamicStaleAt
+              seedDynamicStaleAt,
+              getCurrentSegmentCacheVersion()
             )
           }
           newRenderTree = createRenderTree(newRouteTree, cacheNode)
@@ -1152,7 +1154,13 @@ function createRenderTreeForSegment(
         seedVaryParams,
         bfcacheId
       )
-      writeToBFCache(now, tree.varyPath, cacheNode, dynamicStaleAt)
+      writeToBFCache(
+        now,
+        tree.varyPath,
+        cacheNode,
+        dynamicStaleAt,
+        getCurrentSegmentCacheVersion()
+      )
       return {
         node: createRenderTree(tree, cacheNode),
         needsDynamicRequest: false,
@@ -1333,7 +1341,13 @@ function createRenderTreeForSegment(
   // and will be replaced by the canonical navigation.
   const cacheNode = createCacheNode(rsc, prefetchRsc, varyParams, bfcacheId)
   if (freshness !== FreshnessPolicy.Gesture) {
-    writeToBFCache(now, tree.varyPath, cacheNode, dynamicStaleAt)
+    writeToBFCache(
+      now,
+      tree.varyPath,
+      cacheNode,
+      dynamicStaleAt,
+      getCurrentSegmentCacheVersion()
+    )
   }
 
   return {

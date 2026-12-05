@@ -325,4 +325,63 @@ describe('segment cache (staleness)', () => {
       }
     )
   })
+
+  it('router.refresh() only invalidates the current route and preserves cached dynamic data for other routes', async () => {
+    let page: Playwright.Page
+    const startDate = Date.now()
+
+    const browser = await next.browser('/dynamic-refresh-a', {
+      async beforePageLoad(p: Playwright.Page) {
+        page = p
+        await page.clock.install()
+        await page.clock.setFixedTime(startDate)
+      },
+    })
+
+    const act = createRouterAct(page)
+    const initialA = await browser.elementById('value-a').text()
+    expect(initialA).toMatch(/^A:/)
+
+    // Visit /dynamic-refresh-b so its dynamic response is cached in the BFCache.
+    await act(
+      async () => {
+        await browser.elementByCss('a[href="/dynamic-refresh-b"]').click()
+      },
+      { includes: 'B:' }
+    )
+    const initialB = await browser.elementById('value-b').text()
+    expect(initialB).toMatch(/^B:/)
+
+    // Navigate back to /dynamic-refresh-a within staleTimes.dynamic (30s).
+    await page.clock.setFixedTime(startDate + 5 * 1000)
+    await act(async () => {
+      await browser.elementByCss('a[href="/dynamic-refresh-a"]').click()
+      expect(await browser.elementById('value-a').text()).toBe(initialA)
+    }, 'no-requests')
+
+    // Refresh /dynamic-refresh-a; only /dynamic-refresh-a should be re-fetched.
+    await act(
+      async () => {
+        await browser.elementById('refresh-a').click()
+      },
+      { includes: 'A:' }
+    )
+    const refreshedA = await browser.elementById('value-a').text()
+    expect(refreshedA).toMatch(/^A:/)
+    expect(refreshedA).not.toBe(initialA)
+
+    // Navigating to /dynamic-refresh-b within staleTimes.dynamic should still
+    // serve the cached dynamic data without a server request.
+    await page.clock.setFixedTime(startDate + 10 * 1000)
+    await act(async () => {
+      await browser.elementByCss('a[href="/dynamic-refresh-b"]').click()
+      expect(await browser.elementById('value-b').text()).toBe(initialB)
+    }, 'no-requests')
+
+    // Returning to /dynamic-refresh-a should preserve the refreshed value.
+    await act(async () => {
+      await browser.elementByCss('a[href="/dynamic-refresh-a"]').click()
+      expect(await browser.elementById('value-a').text()).toBe(refreshedA)
+    }, 'no-requests')
+  })
 })

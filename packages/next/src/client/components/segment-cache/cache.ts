@@ -1336,7 +1336,10 @@ export function attemptToFulfillDynamicSegmentFromBFCache(
   // overridden by a per-page unstable_dynamicStaleTime and can't be used to
   // derive the original request time.
   const bfcacheEntry = readFromBFCache(varyPath)
-  if (bfcacheEntry !== null) {
+  if (
+    bfcacheEntry !== null &&
+    bfcacheEntry.segmentCacheVersion === currentSegmentCacheVersion
+  ) {
     // The stale time for dynamic prefetches (default: 5 mins) is different
     // from the stale time for regular navigations (default: 0 secs). Use
     // navigatedAt to compute the correct expiry for prefetch purposes.
@@ -1379,7 +1382,10 @@ export function attemptToUpgradeSegmentFromBFCache(
 ): FulfilledSegmentCacheEntry | null {
   const varyPath = tree.varyPath
   const bfcacheEntry = readFromBFCache(varyPath)
-  if (bfcacheEntry !== null) {
+  if (
+    bfcacheEntry !== null &&
+    bfcacheEntry.segmentCacheVersion === currentSegmentCacheVersion
+  ) {
     const dynamicPrefetchStaleAt =
       bfcacheEntry.navigatedAt + STATIC_STALETIME_MS
     if (now > dynamicPrefetchStaleAt) {

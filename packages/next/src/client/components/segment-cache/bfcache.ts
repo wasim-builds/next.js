@@ -55,6 +55,7 @@ export type BFCacheEntry = {
   navigatedAt: number
   staleAt: number
   version: number
+  segmentCacheVersion: number
   // A BFCacheEntry always represents a completed navigation, so the status is
   // always Fulfilled. The field exists so that BFCacheEntry conforms to the
   // MapValue protocol.
@@ -80,7 +81,8 @@ export function writeToBFCache(
   now: number,
   varyPath: VaryPath,
   cacheNode: CacheNode,
-  dynamicStaleAt: number
+  dynamicStaleAt: number,
+  segmentCacheVersion: number
 ): void {
   if (typeof window === 'undefined') {
     return
@@ -109,6 +111,7 @@ export function writeToBFCache(
     // is exported by a page.
     staleAt: dynamicStaleAt,
     version: currentBfCacheVersion,
+    segmentCacheVersion,
     status: EntryStatus.Fulfilled,
   }
   const isRevalidation = false
